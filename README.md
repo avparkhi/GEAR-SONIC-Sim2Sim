@@ -1,8 +1,6 @@
 # GEAR-SONIC Sim2Sim
 
-Run NVIDIA's GEAR-SONIC whole-body controller for the Unitree G1 humanoid robot in MuJoCo simulation.
-
-GEAR-SONIC is a unified 29-joint whole-body controller trained on human motion data. It can walk, run, crawl, kneel, jump, box, and more — all from a single neural network policy.
+<p><strong>GEAR-SONIC</strong> (Supersizing Motion Tracking for Natural Humanoid Whole-Body Control) is a unified 29-joint whole-body controller for the Unitree G1 humanoid robot, trained on large-scale human motion capture data. Instead of hand-crafting reward functions or splitting control between separate subsystems, SONIC uses a single encoder-decoder neural network that controls every joint simultaneously — legs, waist, arms, and wrists — by learning to track how humans move.</p>
 
 <p>
   <a href="https://nvlabs.github.io/GEAR-SONIC/"><strong>Website</strong></a> |
@@ -11,18 +9,92 @@ GEAR-SONIC is a unified 29-joint whole-body controller trained on human motion d
   <a href="https://nvlabs.github.io/GR00T-WholeBodyControl/"><strong>Docs</strong></a>
 </p>
 
-## Architecture
+---
 
-The sim2sim setup uses **two terminals**:
+## Code Overview
 
-```
-Terminal 1: MuJoCo Physics Sim (Python)
-    ↕ Unitree SDK2 (DDS over loopback)
-Terminal 2: C++ Policy Deployment Binary (TensorRT/ONNX)
-```
+<h3>Decoupled WBC vs SONIC</h3>
 
-- **Terminal 1** runs MuJoCo, simulating the G1 robot physics and rendering the viewer
-- **Terminal 2** runs the neural network policy (encoder + decoder + planner), reads joint states from DDS, computes actions, and publishes joint commands back over DDS
+<p>SONIC is the big upgrade over the Decoupled WBC approach in the GR00T stack — a completely different approach to humanoid control.</p>
+
+<table>
+<thead>
+<tr><th>Aspect</th><th>Decoupled WBC</th><th>SONIC</th></tr>
+</thead>
+<tbody>
+<tr><td>Controls</td><td>Lower body only (12 leg joints), arms via IK</td><td>All 29 joints — legs, waist, arms, wrists</td></tr>
+<tr><td>Trained on</td><td>RL reward functions in Isaac Sim</td><td>Large-scale human motion capture data</td></tr>
+<tr><td>Architecture</td><td>Separate lower-body RL policy + upper-body interpolation/IK, stitched together</td><td>Single encoder-decoder neural network</td></tr>
+<tr><td>Input</td><td>Simple velocity/height commands + separate teleop for arms</td><td>Full-body motion references from kinematic planner or VR teleop</td></tr>
+<tr><td>Capabilities</td><td>Walking, standing, basic arm tracking</td><td>27 locomotion modes — walk, run, crawl, jump, box, stealth, and more</td></tr>
+<tr><td>Used in</td><td>GR00T N1.5 / N1.6</td><td>Latest generation</td></tr>
+</tbody>
+</table>
+
+<p>The Decoupled WBC splits the problem: one RL policy handles legs, inverse kinematics handles arms, and they're stitched together. SONIC replaces all of that with a single neural network that controls every joint simultaneously, trained by watching how humans move.</p>
+
+<h3>What Makes SONIC Different</h3>
+
+<p>The core idea: instead of designing reward functions that describe what "good walking" looks like, SONIC learns directly from large-scale human motion capture data. The policy takes a full-body motion reference as input and tracks it with the robot's body — hence "Supersizing Motion Tracking."</p>
+
+<p>This means the robot can do things that are nearly impossible to specify with reward functions:</p>
+
+<ul>
+<li>Natural arm swing and weight shifting while walking</li>
+<li>Coordinated whole-body movements (crawling, kneeling, getting up)</li>
+<li>27 distinct locomotion styles from a single policy checkpoint</li>
+<li>Smooth transitions between movement types without mode switching</li>
+</ul>
+
+<h3>Sim2Sim Architecture</h3>
+
+<p>The system runs in two processes communicating over DDS (CycloneDDS via Unitree SDK2):</p>
+
+<pre><code>Terminal 1: MuJoCo Physics Sim (Python)
+  gear_sonic/scripts/run_sim_loop.py
+  ├── MuJoCo model + viewer (200 Hz physics, 50 Hz viewer)
+  ├── PD torque control on all 29 joints
+  └── UnitreeSdk2Bridge
+      ├── Subscribe: rt/lowcmd (motor commands from policy)
+      └── Publish: rt/lowstate, rt/odostate, rt/secondary_imu
+         ↕ DDS over loopback
+Terminal 2: C++ Policy Deployment (TensorRT/ONNX)
+  gear_sonic_deploy/deploy.sh → g1_deploy_onnx_ref binary
+  ├── Input Thread (100 Hz)    → keyboard/gamepad/ZMQ → movement state
+  ├── Planner Thread (10 Hz)   → kinematic planner ONNX (739 MB) → motion trajectory
+  ├── Control Thread (50 Hz)   → encoder + decoder ONNX → joint position targets
+  └── Command Writer (500 Hz)  → publishes LowCmd via DDS</code></pre>
+
+<p>The <strong>kinematic planner</strong> generates full-body motion reference trajectories at 30 Hz based on the selected locomotion mode (walk, run, crawl, etc.) and user steering input. The <strong>encoder</strong> takes the current robot state (joint positions/velocities, IMU, gravity, 4-frame history) and produces a latent token. The <strong>decoder</strong> takes that token plus the planner's motion reference and outputs 29 joint position targets. PD control on the MuJoCo side converts those targets to torques.</p>
+
+<h3>Repository Structure</h3>
+
+<pre><code>GEAR-SONIC-Sim2Sim/
+├── gear_sonic/                  → Python: MuJoCo sim + DDS bridge + robot model
+│   ├── scripts/run_sim_loop.py  → Entry point for physics simulation
+│   ├── utils/mujoco_sim/        → MuJoCo env, DDS bridge, YAML configs
+│   ├── data/robot_model/        → G1 URDF, meshes, Pinocchio FK/IK
+│   └── trl/utils/               → SMPL-X body model, motion retargeting utils
+├── gear_sonic_deploy/           → C++: real-time policy inference (TensorRT/ONNX)
+│   ├── src/g1/                  → Main binary: encoder, decoder, planner, input handlers
+│   ├── policy/release/          → Downloaded ONNX models (~88 MB)
+│   ├── planner/                 → Kinematic planner ONNX (~739 MB)
+│   └── reference/example/       → 13 reference motion files
+├── decoupled_wbc/               → Legacy: separated lower/upper body control
+│   ├── control/teleop/          → VR teleoperation (Pico, Vive, Manus gloves)
+│   └── sim2mujoco/              → Older sim2sim with decoupled architecture
+├── external_dependencies/
+│   └── unitree_sdk2_python/     → Unitree SDK2 Python DDS bindings
+├── install_scripts/             → Setup scripts (MuJoCo venv, Pico, ROS, LeapMotion)
+└── download_from_hf.py          → Downloads model checkpoints from HuggingFace</code></pre>
+
+<p><code>gear_sonic</code> handles the simulation side — it loads the G1 robot into MuJoCo, runs PD control at 200 Hz, and bridges to the policy via DDS. <code>gear_sonic_deploy</code> is the real-time C++ inference engine that runs the neural network at 50 Hz using TensorRT or ONNX Runtime. <code>decoupled_wbc</code> contains the older separated controller plus the full VR teleoperation stack (Pico headset, HTC Vive, Manus gloves) used for data collection.</p>
+
+<h3>Key Configuration</h3>
+
+<p>The G1 robot is configured as 29 DOF: 12 leg joints (hips, knees, ankles) + 3 waist joints + 14 arm/wrist joints. Each joint has tuned PD gains (Kp: 4–400, Kd: 0.1–5.0) and the policy runs with 4-frame observation history at 0.02s intervals for temporal context. The observation vector includes base velocity, IMU gravity projection, all joint positions/velocities, previous actions, and phase signals.</p>
+
+---
 
 ## Prerequisites
 
@@ -197,32 +269,7 @@ Press the same number key multiple times to cycle through related modes within a
 | DDS multicast disabled on loopback | Expected warning. Unicast works fine for sim2sim over loopback. |
 | First run is slow | TensorRT converts ONNX to `.trt` on first launch (~50s for planner). Cached on subsequent runs. |
 
-## Project Structure
-
-```
-GEAR-SONIC-Sim2Sim/
-├── gear_sonic/                    # Python package
-│   ├── scripts/
-│   │   └── run_sim_loop.py        # MuJoCo simulation entry point
-│   └── utils/mujoco_sim/
-│       ├── unitree_sdk2py_bridge.py   # DDS bridge (Python side)
-│       └── wbc_configs/               # Robot config YAMLs
-├── gear_sonic_deploy/             # C++ deployment
-│   ├── deploy.sh                  # Main launcher
-│   ├── scripts/
-│   │   ├── install_deps.sh        # Install build dependencies
-│   │   └── setup_env.sh           # Environment setup
-│   ├── src/                       # C++ source (policy, planner, input)
-│   ├── policy/release/            # ONNX models (downloaded)
-│   ├── planner/                   # Planner ONNX (downloaded)
-│   └── reference/example/         # 13 reference motion files
-├── external_dependencies/
-│   └── unitree_sdk2_python/       # Unitree SDK2 Python bindings
-├── install_scripts/
-│   └── install_mujoco_sim.sh      # MuJoCo venv setup
-├── download_from_hf.py            # Model checkpoint downloader
-└── pyproject.toml                 # Python project config
-```
+---
 
 ## References
 
